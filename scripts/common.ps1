@@ -1,7 +1,16 @@
 $ErrorActionPreference = 'Stop'
 
 $Root      = Split-Path $PSScriptRoot -Parent
-$GameDir   = if ($env:RT2_GAME_DIR) { $env:RT2_GAME_DIR } else { 'C:\Program Files (x86)\GOG Galaxy\Games\Railroad Tycoon II' }
+# RT2_GAME_DIR wins; otherwise the first default folder that holds the game, GOG before Steam.
+$DefaultGameDirs = @(
+    'C:\Program Files (x86)\GOG Galaxy\Games\Railroad Tycoon II',
+    'C:\Program Files (x86)\Steam\steamapps\common\Railroad Tycoon 2 Platinum'
+)
+$GameDir = $env:RT2_GAME_DIR
+if (-not $GameDir) {
+    $GameDir = $DefaultGameDirs | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'RT2_PLAT.EXE') } | Select-Object -First 1
+}
+if (-not $GameDir) { $GameDir = $DefaultGameDirs[0] }
 $GameExe   = Join-Path $GameDir 'RT2_PLAT.EXE'
 $BackupDir = Join-Path $Root 'backup\original'
 $BackupFiles    = Join-Path $BackupDir 'files'
@@ -9,8 +18,12 @@ $ManifestPath   = Join-Path $BackupDir 'manifest.csv'
 $CompatPath     = Join-Path $BackupDir 'compat.json'
 $BuildDir  = Join-Path $Root 'build'
 
-# SHA-256 of the GOG Railroad Tycoon II Platinum executable this mod is written against.
-$KnownExeHash = '510B9E449612E5C6619D0B86CB65C453CEFD26370065F1FD77865760D017E474'
+# SHA-256 of the Railroad Tycoon II Platinum executables this mod supports. The Steam one is
+# packed, but unpacks in memory to the code of the GOG one.
+$KnownExes = @{
+    '510B9E449612E5C6619D0B86CB65C453CEFD26370065F1FD77865760D017E474' = 'GOG'
+    '9DCF0D13C343D33A92F5540A7B1CCE82D87CBA8ADFBF276C577E7AB0178D9A07' = 'Steam'
+}
 
 # Every file the mod may ever place in the game folder. Rollback removes these
 # (only if they were not part of the original install).
@@ -28,6 +41,16 @@ function Write-Warn2($msg) { Write-Host "    $msg" -ForegroundColor Yellow }
 function Assert-GameNotRunning {
     $p = Get-Process -Name 'RT2_PLAT' -ErrorAction SilentlyContinue
     if ($p) { throw 'Railroad Tycoon II is running. Quit the game first, then run this again.' }
+}
+
+# There is one backup, so it must never be used for a different copy of the game.
+function Assert-BackupIsForGameDir {
+    $infoPath = Join-Path $BackupDir 'info.json'
+    if (-not (Test-Path $infoPath)) { return }
+    $saved = (Get-Content $infoPath -Raw | ConvertFrom-Json).GameDir
+    if ($saved -and $saved.TrimEnd('\') -ne $GameDir.TrimEnd('\')) {
+        throw "The backup in $BackupDir belongs to $saved, not to $GameDir. Set RT2_GAME_DIR to that folder to work with it, or use a separate copy of rt2wide for this game folder."
+    }
 }
 
 function Get-RelativePath([string]$base, [string]$full) {

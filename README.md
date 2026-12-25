@@ -1,6 +1,6 @@
 # rt2wide
 
-Widescreen and ultrawide support for **Railroad Tycoon II Platinum** (GOG edition) on modern Windows.
+Widescreen and ultrawide support for **Railroad Tycoon II Platinum** (GOG and Steam editions) on modern Windows.
 
 rt2wide is a drop-in `ddraw.dll` that replaces the game's DirectDraw with its own implementation and shows the picture through OpenGL in a borderless full-screen window. In wide mode the game draws at a resolution shaped like your monitor, so on a wide screen you see **more of the map**, not a stretched picture.
 
@@ -22,8 +22,10 @@ Experimental, tested on two machines (3440x1440 and 1920x1080, both Windows 11, 
 
 ## Requirements
 
-- Railroad Tycoon II Platinum from GOG. The installer checks for this exact `RT2_PLAT.EXE`:
-  SHA-256 `510B9E449612E5C6619D0B86CB65C453CEFD26370065F1FD77865760D017E474`.
+- Railroad Tycoon II Platinum from GOG or Steam. The installer only accepts these exact `RT2_PLAT.EXE` files (SHA-256):
+  - GOG: `510B9E449612E5C6619D0B86CB65C453CEFD26370065F1FD77865760D017E474`
+  - Steam: `9DCF0D13C343D33A92F5540A7B1CCE82D87CBA8ADFBF276C577E7AB0178D9A07`
+
   The game-specific parts also check the code they touch and switch themselves off on any other build.
 - Windows 10 or 11 and an OpenGL-capable GPU. If OpenGL misbehaves, set `renderer=gdi`.
 
@@ -40,9 +42,14 @@ Close the game and run `INSTALL.cmd`. It:
 2. Copies `ddraw.dll` and `rt2wide.ini` into the game folder. No original game file is changed.
 3. Removes the "Windows XP SP2" compatibility mode that GOG sets for the game. That mode makes Windows run the game as administrator, with a UAC prompt on every launch. The machine-wide copy of the setting needs admin rights, so you may see one UAC prompt during install. Use `INSTALL.cmd -KeepXpMode` to skip this step.
 
-Then start the game as usual, for example with Play in GOG Galaxy.
+Then start the game as usual, for example with Play in GOG Galaxy or Steam. The Steam edition only runs when started through Steam.
 
-The game folder defaults to `C:\Program Files (x86)\GOG Galaxy\Games\Railroad Tycoon II`. Set the `RT2_GAME_DIR` environment variable to use another location.
+The installer looks for the game in these folders, in this order:
+
+- `C:\Program Files (x86)\GOG Galaxy\Games\Railroad Tycoon II`
+- `C:\Program Files (x86)\Steam\steamapps\common\Railroad Tycoon 2 Platinum`
+
+Set the `RT2_GAME_DIR` environment variable to use another location. The backup belongs to one game folder, so to install into both editions, use a separate copy of rt2wide for each.
 
 ## Uninstall / roll back
 
