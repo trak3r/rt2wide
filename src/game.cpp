@@ -849,6 +849,21 @@ static void widen_map_drag(int screen_w, int screen_h) {
     log_line("Game: map dragging works on the whole screen");
 }
 
+// The minimap's grain is computed per pixel, with each row y shifted by
+// (y * 0x5744e7) % max(713 - y, 1). The original minimap ends at row 711; moved further down,
+// every row gets shift 0 and the grain turns into vertical lines. Moving the 713 (mov edx,
+// 0x2c9 in the 8-bit and the 16-bit loop) with the panel keeps the original divisors.
+static void fix_minimap_grain(int dy) {
+    const uintptr_t kGrain8Bit = 0x4aca75, kGrain16Bit = 0x4acc11;
+    if (!is_imm32(kGrain8Bit, kMovEdxImm32, 0x2c9) || !is_imm32(kGrain16Bit, kMovEdxImm32, 0x2c9)) {
+        log_line("Game: minimap grain not recognised, left as is");
+        return;
+    }
+    patch_imm32(kGrain8Bit, 0x2c9u + dy);
+    patch_imm32(kGrain16Bit, 0x2c9u + dy);
+    log_line("Game: minimap grain follows the panel");
+}
+
 // Runs inside the game's display probe, after the settings defaults are set and before a
 // mode is chosen. Mode 0 is the game's own resizable window; its size is taken from +0x10/+0x14.
 void game_on_display_probe() {
@@ -867,7 +882,10 @@ void game_on_display_probe() {
     install_layout_hook();
     install_movie_hook();
     if (w > 1024 || h > 768) centre_flash_message(w, h);
-    if (h > 768) move_speed_slider(h - 768);
+    if (h > 768) {
+        move_speed_slider(h - 768);
+        fix_minimap_grain(h - 768);
+    }
     if (w > 1024 || h > 768) {
         widen_map_drag(w, h);
         page_events_in_page_coords();
