@@ -647,8 +647,9 @@ static void install_layout_hook() {
 }
 
 // One-byte opcodes with a 32-bit immediate operand; kModRmEsi is the byte after 0x81 in
-// "op esi, imm32" (/0 = add).
-enum { kPushImm32 = 0x68, kMovEdxImm32 = 0xBA, kAddEaxImm32 = 0x05, kModRmEsi = 0xC6, kCallRel32 = 0xE8 };
+// "op esi, imm32" (/0 = add); the two kModRmCmp ones likewise for "cmp ecx/edx, imm32".
+enum { kPushImm32 = 0x68, kMovEdxImm32 = 0xBA, kAddEaxImm32 = 0x05, kModRmEsi = 0xC6, kCallRel32 = 0xE8,
+       kModRmCmpEcx = 0xF9, kModRmCmpEdx = 0xFA };
 
 static bool is_imm32(uintptr_t va, uint8_t opcode, uint32_t value) {
     const uint8_t* p = (const uint8_t*)va;
@@ -833,6 +834,21 @@ static void move_speed_slider(int dy) {
     log_line("Game: speed slider moved down %d", dy);
 }
 
+// Dragging the map with the middle button is ignored while the pointer is outside 1024x768
+// (cmp ecx, 0x400 for x and cmp edx, 0x300 for y), so on a larger screen the map stops
+// moving past those lines and jumps when the pointer comes back.
+static void widen_map_drag(int screen_w, int screen_h) {
+    const uintptr_t kDragRight = 0x47ae66, kDragBottom = 0x47ae72;
+    if (*(const uint8_t*)kDragRight != 0x81 || !is_imm32(kDragRight + 1, kModRmCmpEcx, 1024) ||
+        *(const uint8_t*)kDragBottom != 0x81 || !is_imm32(kDragBottom + 1, kModRmCmpEdx, 768)) {
+        log_line("Game: map dragging not recognised, left as is");
+        return;
+    }
+    patch_imm32(kDragRight + 1, screen_w);
+    patch_imm32(kDragBottom + 1, screen_h);
+    log_line("Game: map dragging works on the whole screen");
+}
+
 // Runs inside the game's display probe, after the settings defaults are set and before a
 // mode is chosen. Mode 0 is the game's own resizable window; its size is taken from +0x10/+0x14.
 void game_on_display_probe() {
@@ -853,6 +869,7 @@ void game_on_display_probe() {
     if (w > 1024 || h > 768) centre_flash_message(w, h);
     if (h > 768) move_speed_slider(h - 768);
     if (w > 1024 || h > 768) {
+        widen_map_drag(w, h);
         page_events_in_page_coords();
         page_draws_in_page_coords();
     }
