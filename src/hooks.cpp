@@ -9,11 +9,15 @@ typedef BOOL(WINAPI* GetCursorPosFn)(LPPOINT);
 typedef BOOL(WINAPI* PointFn)(HWND, LPPOINT);
 typedef BOOL(WINAPI* RectFn)(HWND, LPRECT);
 typedef int(WINAPI* GetDeviceCapsFn)(HDC, int);
+typedef ATOM(WINAPI* RegisterClassAFn)(const WNDCLASSA*);
+typedef uint32_t(WINAPI* SmackDoFrameFn)(void*);
 
 static GetCursorPosFn o_GetCursorPos;
 static PointFn o_ScreenToClient, o_ClientToScreen;
 static RectFn o_GetClientRect, o_GetWindowRect;
 static GetDeviceCapsFn o_GetDeviceCaps;
+static RegisterClassAFn o_RegisterClassA;
+static SmackDoFrameFn o_SmackDoFrame;
 
 static volatile LONG g_cursor_override;
 static POINT g_cursor;
@@ -65,6 +69,20 @@ static int WINAPI h_GetDeviceCaps(HDC hdc, int index) {
     return reported;
 }
 
+// The game's window has a white background, which would show until the first frame is drawn.
+static ATOM WINAPI h_RegisterClassA(const WNDCLASSA* wc) {
+    if (!wc) return o_RegisterClassA(wc);
+    WNDCLASSA black = *wc;
+    black.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    return o_RegisterClassA(&black);
+}
+
+static uint32_t WINAPI h_SmackDoFrame(void* smk) {
+    uint32_t r = o_SmackDoFrame(smk);
+    game_movie_frame(smk);
+    return r;
+}
+
 static bool patch_import(HMODULE mod, const char* dll, const char* name, void* repl, void** orig) {
     uint8_t* base = (uint8_t*)mod;
     IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
@@ -105,7 +123,9 @@ void hooks_install() {
         {"USER32.dll", "ClientToScreen", (void*)h_ClientToScreen, (void**)&o_ClientToScreen},
         {"USER32.dll", "GetClientRect", (void*)h_GetClientRect, (void**)&o_GetClientRect},
         {"USER32.dll", "GetWindowRect", (void*)h_GetWindowRect, (void**)&o_GetWindowRect},
+        {"USER32.dll", "RegisterClassA", (void*)h_RegisterClassA, (void**)&o_RegisterClassA},
         {"GDI32.dll", "GetDeviceCaps", (void*)h_GetDeviceCaps, (void**)&o_GetDeviceCaps},
+        {"smackw32.dll", "_SmackDoFrame@4", (void*)h_SmackDoFrame, (void**)&o_SmackDoFrame},
     };
     for (auto& h : hooks) {
         void* before = *h.orig;

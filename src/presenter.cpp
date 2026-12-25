@@ -489,6 +489,12 @@ static void make_borderless(HWND hwnd) {
     SetWindowLongA(hwnd, GWL_EXSTYLE, GetWindowLongA(hwnd, GWL_EXSTYLE) & ~kFrameExStyles);
     SetWindowPos(hwnd, HWND_TOP, g_monitor.left, g_monitor.top, g_monitor.right - g_monitor.left,
                  g_monitor.bottom - g_monitor.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+    if (!g_thread) {
+        // Black until the render thread has a first frame; starting OpenGL can take a second.
+        HDC hdc = GetDC(hwnd);
+        PatBlt(hdc, 0, 0, g_monitor.right - g_monitor.left, g_monitor.bottom - g_monitor.top, BLACKNESS);
+        ReleaseDC(hwnd, hdc);
+    }
     log_line("Presenter: window %p now borderless at (%ld,%ld) %ldx%ld", hwnd, g_monitor.left, g_monitor.top,
              g_monitor.right - g_monitor.left, g_monitor.bottom - g_monitor.top);
 }
