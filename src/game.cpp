@@ -793,6 +793,78 @@ static void page_draws_in_page_coords() {
     log_line("Game: page draws given page coordinates");
 }
 
+// While a full-screen page is open the game hides mainwin (window +0x49 = 0), as the page covers
+// all of a 1024x768 screen. Around a centred page the old picture stays, and with nothing
+// drawing there a dialog dragged across it would leave a trail. The redraw (0x502200) draws the
+// windows back to front (first at kBackWindow, +0x4d next) at kDrawWindowCall, clipped to the
+// areas listed at kDirtyAreas (+0 left, +4 top, +8 right, +0xc bottom, inclusive, +0x10 next).
+// What mainwin draws is copied there, and the copy fills those areas while mainwin is hidden.
+// Without a mainwin, in the menus, they are filled black.
+static const uintptr_t kDrawWindowCall = 0x50237d, kDrawWindow = 0x5070a0;
+static const uintptr_t kBackWindow = 0x57fea8, kDirtyAreas = 0x57febc;
+typedef void(__fastcall* DrawWindowFn)(uint8_t* win);
+
+enum class Backdrop { Save, Restore, Black };
+
+static void backdrop(Backdrop what) {
+    static uint8_t* copy;
+    static int copy_w, copy_h, copy_bpp;
+    uint8_t* screen = *(uint8_t**)(kScreen + 0x19);
+    int w = *(int*)kScreenWidth, h = *(int*)kScreenHeight, bpp = *(int*)kScreen8Bit ? 1 : 2;
+    if (!screen || w <= 0 || h <= 0) return;
+    bool same_size = copy && copy_w == w && copy_h == h && copy_bpp == bpp;
+    if (what == Backdrop::Restore && !same_size) return;
+    if (what == Backdrop::Save && !same_size) {
+        free(copy);
+        copy = (uint8_t*)malloc((size_t)w * h * bpp);
+        if (!copy) return;
+        copy_w = w;
+        copy_h = h;
+        copy_bpp = bpp;
+        memcpy(copy, screen, (size_t)w * h * bpp);
+        return;
+    }
+    for (const int* a = *(const int**)kDirtyAreas; a; a = *(const int**)(a + 4)) {
+        int left = a[0] < 0 ? 0 : a[0], right = a[2] >= w ? w - 1 : a[2];
+        int top = a[1] < 0 ? 0 : a[1], bottom = a[3] >= h ? h - 1 : a[3];
+        if (left > right) continue;
+        for (int y = top; y <= bottom; y++) {
+            size_t at = ((size_t)y * w + left) * bpp, size = (size_t)(right - left + 1) * bpp;
+            if (what == Backdrop::Save) memcpy(copy + at, screen + at, size);
+            else if (what == Backdrop::Restore) memcpy(screen + at, copy + at, size);
+            else memset(screen + at, 0, size);
+        }
+    }
+}
+
+static void __fastcall h_draw_window(uint8_t* win) {
+    DrawWindowFn draw = (DrawWindowFn)kDrawWindow;
+    // The game's own checks: nothing is painted while redraws are only being collected.
+    bool paints = !*(int*)0x57b3d4 && !*(int*)0x57b3e0 && !*(int*)0x57b3b8;
+    if (win != *(uint8_t**)kBackWindow || !paints) { draw(win); return; }
+    bool visible = *(int*)(win + 0x49) != 0;
+    if (win != g_mainwin) {
+        backdrop(Backdrop::Black);
+        draw(win);
+    } else if (visible) {
+        // Windows in front cut their area out of what is drawn; the copy needs it all.
+        uint8_t* next = *(uint8_t**)(win + 0x4d);
+        *(uint8_t**)(win + 0x4d) = nullptr;
+        draw(win);
+        *(uint8_t**)(win + 0x4d) = next;
+        backdrop(Backdrop::Save);
+    } else {
+        backdrop(Backdrop::Restore);
+    }
+}
+
+static void keep_backdrop_of_pages() {
+    uint32_t rel = (uint32_t)(kDrawWindow - (kDrawWindowCall + 5));
+    if (!is_imm32(kDrawWindowCall, kCallRel32, rel)) { log_line("Game: window drawing not recognised, left as is"); return; }
+    patch_imm32(kDrawWindowCall, (uint32_t)((uintptr_t)h_draw_window - (kDrawWindowCall + 5)));
+    log_line("Game: picture around pages is kept");
+}
+
 // The "Game Paused" / "Game Speed" message (text at 0x57fef8) is drawn centred in a fixed
 // box (100,214)-(923,343), centred on 1024x768. Widening the box to keep the same side
 // margins and moving it down by half the extra height centres it on the real screen; the
@@ -890,5 +962,6 @@ void game_on_display_probe() {
         widen_map_drag(w, h);
         page_events_in_page_coords();
         page_draws_in_page_coords();
+        keep_backdrop_of_pages();
     }
 }
