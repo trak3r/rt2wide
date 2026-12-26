@@ -3,23 +3,25 @@ param([switch]$AllowUnknownExe)
 . "$PSScriptRoot\common.ps1"
 
 if (Test-Path $ManifestPath) {
+    Assert-BackupIsForGameDir
     Write-Ok "Original backup already exists at $BackupDir (left untouched)."
     return
 }
 
 Write-Step "Checking the game folder is in its original state"
-if (-not (Test-Path $GameExe)) { throw "Game not found at $GameExe" }
+if (-not (Test-Path $GameExe)) { throw "Game not found at $GameExe. Set the RT2_GAME_DIR environment variable to the game folder." }
 Assert-GameNotRunning
 foreach ($f in $ModFiles) {
     if (Test-Path (Join-Path $GameDir $f)) {
-        throw "$f already exists in the game folder, so it is not in its original state. Remove it (or repair the game in GOG Galaxy) before taking the backup."
+        throw "$f already exists in the game folder, so it is not in its original state. If it is left over from copying rt2wide in by hand, delete it and run this again."
     }
 }
 $exeHash = (Get-FileHash $GameExe -Algorithm SHA256).Hash
-if ($exeHash -ne $KnownExeHash -and -not $AllowUnknownExe) {
-    throw "RT2_PLAT.EXE is not the expected GOG build (hash $exeHash). Re-run with -AllowUnknownExe to back it up anyway."
+if (-not $KnownExes[$exeHash] -and -not $AllowUnknownExe) {
+    throw "RT2_PLAT.EXE is not a known GOG or Steam build (hash $exeHash). Re-run with -AllowUnknownExe to back it up anyway."
 }
-Write-Ok "RT2_PLAT.EXE matches the GOG build."
+if ($KnownExes[$exeHash]) { Write-Ok "RT2_PLAT.EXE matches the $($KnownExes[$exeHash]) build." }
+else { Write-Warn2 "RT2_PLAT.EXE is an unknown build (hash $exeHash)." }
 
 Write-Step "Copying the whole game folder to $BackupFiles"
 New-Item -ItemType Directory -Force $BackupFiles | Out-Null

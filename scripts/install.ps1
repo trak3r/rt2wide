@@ -7,8 +7,8 @@ Assert-GameNotRunning
 & "$PSScriptRoot\backup.ps1" -AllowUnknownExe:$AllowUnknownExe
 
 $exeHash = (Get-FileHash $GameExe -Algorithm SHA256).Hash
-if ($exeHash -ne $KnownExeHash -and -not $AllowUnknownExe) {
-    throw "RT2_PLAT.EXE is not the GOG build this mod was made for (hash $exeHash). Not installing."
+if (-not $KnownExes[$exeHash] -and -not $AllowUnknownExe) {
+    throw "RT2_PLAT.EXE is not one of the GOG or Steam builds this mod supports (hash $exeHash). Not installing."
 }
 
 $dll = Join-Path $BuildDir 'ddraw.dll'

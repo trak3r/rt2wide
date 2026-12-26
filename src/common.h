@@ -8,11 +8,15 @@
 
 enum class Renderer { OpenGL, Gdi };
 enum class Scaling { Aspect, Integer, Stretch };
+// Full-screen movies in wide mode: original size, as large as fits, whole screen distorted,
+// whole screen cropped.
+enum class Cinematics { Center, Fit, Stretch, Crop };
 
 struct Config {
     bool enabled = true;
     Renderer renderer = Renderer::OpenGL;
     Scaling scaling = Scaling::Aspect;
+    Cinematics cinematics = Cinematics::Fit;
     bool linear_filter = true;
     bool vsync = true;
     // wide: run the game in its own resizable windowed mode at a monitor-shaped logical size.
@@ -91,5 +95,7 @@ bool game_verified();
 void game_on_display_probe();
 void game_log_settings(const char* when);
 void game_dump_layout();
+// Called after Smacker has decoded a frame of any movie.
+void game_movie_frame(const void* smk);
 
 void debug_start();

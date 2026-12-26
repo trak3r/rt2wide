@@ -30,6 +30,7 @@ static const Signature kSignatures[] = {
     {0x507400, {0xA1, 0xB8, 0xFE, 0x57, 0x00, 0x83, 0xEC, 0x4C, 0x85, 0xC0}},
 };
 
+static const uintptr_t kScreen = 0x57ab88;  // the screen surface
 static const uintptr_t kScreenWidth = 0x57ab99;
 static const uintptr_t kScreenHeight = 0x57ab9d;
 static const uintptr_t kUiWindowLoad = 0x507600;
@@ -457,6 +458,113 @@ static int __fastcall h_ui_window_command(void* win, void* edx, int* msg) {
     return r;
 }
 
+// Full-screen movies (intro, campaign). The player (0x4bc1d0) opens smackwi2.win at (0,0) in
+// the windowed display mode: a 1024x768 page with a 640x480 movie control (type 0x40) in its
+// middle, over an image control whose draw callback paints black around the movie, but only
+// on a screen exactly 1024 wide. Here the page covers the real screen, the movie control gets
+// the rect chosen by [display] cinematics and the callback is replaced.
+//
+// Movie control: +0x7f scale the movie to the control's size, +0xaf Smacker handle, +0xb3
+// decoded frame (control width x height, 8 bit; the movie is at its top left). The control
+// decodes and draws clipped to the screen, so its rect may extend past the edges.
+// Smacker handle: +0x04/+0x08 width/height, +0x14 type.
+static const uintptr_t kMovieWindow = 0x579410;  // the player's window while a movie plays
+static const uintptr_t kMovieBackdrop = 0x4bbf80, kFillRect = 0x4f7480;
+static const uint8_t kMovieBackdropCode[] = {0xA1, 0xD4, 0xB3, 0x57, 0x00, 0x85, 0xC0, 0x0F, 0x85};
+static const int kMovieBackdropPrologue = 5;
+static const uint8_t kFillRectCode[] = {0xA1, 0xE0, 0xB3, 0x57, 0x00, 0x85, 0xC0, 0x53, 0x55};
+enum { kMovieControl = 4101, kMovieText = 4102, kMovieBackdropImage = 4103 };
+enum { kSmackerInterlaced = 2 };
+typedef void(__fastcall* MovieBackdropFn)(int id, int edx, int, int, int x, int y, int w, int h, int z);
+typedef void(__fastcall* FillRectFn)(void* screen, int left, int top, int right, int bottom);  // black, inclusive
+static MovieBackdropFn o_movie_backdrop;
+static uint8_t* g_movie_page;
+
+// Where a movie of mw x mh goes on a sw x sh screen.
+static RECT cinematic_rect(Cinematics mode, int mw, int mh, int sw, int sh) {
+    int w = mw, h = mh;
+    if (mode == Cinematics::Stretch) {
+        w = sw;
+        h = sh;
+    } else if (mode == Cinematics::Fit) {
+        // The largest size of the movie's shape that fits on the screen.
+        if ((int64_t)sw * mh >= (int64_t)sh * mw) { h = sh; w = (int)((int64_t)sh * mw / mh); }
+        else { w = sw; h = (int)((int64_t)sw * mh / mw); }
+    } else if (mode == Cinematics::Crop) {
+        // The smallest size of the movie's shape that covers the screen, rounded up.
+        if ((int64_t)sw * mh >= (int64_t)sh * mw) { w = sw; h = (int)(((int64_t)sw * mh + mw - 1) / mw); }
+        else { h = sh; w = (int)(((int64_t)sh * mw + mh - 1) / mh); }
+    }
+    int x = (sw - w) / 2, y = (sh - h) / 2;
+    return RECT{x, y, x + w, y + h};
+}
+
+static void set_control_rect(uint8_t* c, int x, int y, int w, int h) {
+    ctl16(c, 0x0b) = (int16_t)x;
+    ctl16(c, 0x0d) = (int16_t)y;
+    ctl16(c, 0x0f) = (int16_t)w;
+    ctl16(c, 0x11) = (int16_t)h;
+}
+
+static void lay_out_movie_page(uint8_t* win) {
+    uint8_t* movie = find_control(win, kMovieControl);
+    uint8_t* backdrop = find_control(win, kMovieBackdropImage);
+    if (!o_movie_backdrop || !movie || !backdrop || *(uint16_t*)(movie + 0x06) != 0x40) {
+        log_line("Game: movie page not recognised, left as is");
+        return;
+    }
+    int sw = *(int*)kScreenWidth, sh = *(int*)kScreenHeight;
+    *(int*)(win + 0x09) = *(int*)(win + 0x19) = *(int*)(win + 0x55) = sw;
+    *(int*)(win + 0x0d) = *(int*)(win + 0x1d) = *(int*)(win + 0x59) = sh;
+    set_control_rect(backdrop, 0, 0, sw, sh);
+
+    int mw = ctl16(movie, 0x0f), mh = ctl16(movie, 0x11);
+    RECT r = cinematic_rect(g_cfg.cinematics, mw, mh, sw, sh);
+    int w = r.right - r.left, h = r.bottom - r.top;
+    set_control_rect(movie, r.left, r.top, w, h);
+    if (w != mw || h != mh) *(int*)(movie + 0x7f) = 1;
+    if (uint8_t* text = find_control(win, kMovieText)) {
+        ctl16(text, 0x0b) = (int16_t)((sw - ctl16(text, 0x0f)) / 2);
+        ctl16(text, 0x0d) = (int16_t)(sh - ctl16(text, 0x11));
+    }
+    g_movie_page = win;
+    log_line("Game: movie %dx%d placed at (%ld,%ld) %dx%d on %dx%d", mw, mh, r.left, r.top, w, h, sw, sh);
+}
+
+static void __fastcall h_movie_backdrop(int id, int edx, int a, int b, int x, int y, int w, int h, int z) {
+    uint8_t* win = *(uint8_t**)kMovieWindow;
+    uint8_t* movie = win && win == g_movie_page ? find_control(win, kMovieControl) : nullptr;
+    if (!movie) { o_movie_backdrop(id, edx, a, b, x, y, w, h, z); return; }
+    // The game's own checks: nothing is painted while redraws are only being collected.
+    if (*(int*)0x57b3d4 || *(int*)0x57b3e0 || *(int*)0x57b3b8) return;
+    int sw = *(int*)kScreenWidth, sh = *(int*)kScreenHeight;
+    int left = ctl16(movie, 0x0b), top = ctl16(movie, 0x0d);
+    int right = left + ctl16(movie, 0x0f), bottom = top + ctl16(movie, 0x11);
+    FillRectFn fill = (FillRectFn)kFillRect;
+    void* screen = (void*)kScreen;
+    if (top > 0) fill(screen, 0, 0, sw - 1, top - 1);
+    if (bottom < sh) fill(screen, 0, bottom, sw - 1, sh - 1);
+    int y0 = top > 0 ? top : 0, y1 = (bottom < sh ? bottom : sh) - 1;
+    if (left > 0) fill(screen, 0, y0, left - 1, y1);
+    if (right < sw) fill(screen, right, y0, sw - 1, y1);
+}
+
+// The campaign movies only decode every other line and leave the rest black. That is how they
+// look at their original size, but scaled up the gaps turn into uneven stripes, so there each
+// missing line repeats the one above it.
+void game_movie_frame(const void* smk) {
+    uint8_t* win = g_movie_page;
+    if (!win || win != *(uint8_t**)kMovieWindow) return;
+    uint8_t* movie = find_control(win, kMovieControl);
+    if (!movie || *(const void**)(movie + 0xaf) != smk || !*(int*)(movie + 0x7f)) return;
+    const int* info = (const int*)smk;
+    if (!(info[5] & kSmackerInterlaced)) return;
+    uint8_t* frame = *(uint8_t**)(movie + 0xb3);
+    int pitch = ctl16(movie, 0x0f), rows = ctl16(movie, 0x11);
+    if (!frame || info[1] > pitch || info[2] > rows) return;
+    for (int y = 0; y + 1 < info[2]; y += 2) memcpy(frame + (y + 1) * pitch, frame + y * pitch, info[1]);
+}
+
 typedef void*(__fastcall* UiWindowLoadFn)(void* win, void* edx, int x, int y, const char* name);
 static UiWindowLoadFn o_ui_window_load;
 
@@ -502,10 +610,12 @@ static void* __fastcall h_ui_window_load(void* win, void* edx, int x, int y, con
     TRACE("Game ui_window_load", "%s at (%d,%d)%s", name ? name : "?", x, y,
           centre ? " -> centred" : hud ? " -> moved with the HUD" : "");
     if (win == g_mainwin) g_mainwin = nullptr;
+    if (win == g_movie_page) g_movie_page = nullptr;
     int nx = centre ? x + dx / 2 : hud ? section_shift(x, dx) + x : x;
     int ny = centre ? y + dy / 2 : hud ? y + dy : y;
     void* r = o_ui_window_load(win, edx, nx, ny, name);
     if (name && _stricmp(name, "mainwin.win") == 0) widen_mainwin((uint8_t*)win);
+    if (name && _stricmp(name, "smackwi2.win") == 0) lay_out_movie_page((uint8_t*)win);
     return r;
 }
 
@@ -537,8 +647,9 @@ static void install_layout_hook() {
 }
 
 // One-byte opcodes with a 32-bit immediate operand; kModRmEsi is the byte after 0x81 in
-// "op esi, imm32" (/0 = add).
-enum { kPushImm32 = 0x68, kMovEdxImm32 = 0xBA, kAddEaxImm32 = 0x05, kModRmEsi = 0xC6, kCallRel32 = 0xE8 };
+// "op esi, imm32" (/0 = add); the two kModRmCmp ones likewise for "cmp ecx/edx, imm32".
+enum { kPushImm32 = 0x68, kMovEdxImm32 = 0xBA, kAddEaxImm32 = 0x05, kModRmEsi = 0xC6, kCallRel32 = 0xE8,
+       kModRmCmpEcx = 0xF9, kModRmCmpEdx = 0xFA };
 
 static bool is_imm32(uintptr_t va, uint8_t opcode, uint32_t value) {
     const uint8_t* p = (const uint8_t*)va;
@@ -552,6 +663,31 @@ static void patch_imm32(uintptr_t va, uint32_t value) {
     *(uint32_t*)(p + 1) = value;
     VirtualProtect(p + 1, 4, old, &old);
     FlushInstructionCache(GetCurrentProcess(), p + 1, 4);
+}
+
+// A closing movie leaves its last frame on the screen, and what is redrawn after it may be a
+// centred 1024x768 page that covers only part of that. The player closes the movie window at
+// kMovieCloseCall, which also redraws the area of the window.
+static const uintptr_t kMovieCloseCall = 0x4bc3fd, kCloseWindow = 0x503500;
+typedef void(__fastcall* CloseWindowFn)(uint8_t* win);
+
+static void __fastcall h_close_movie(uint8_t* win) {
+    if (win && win == g_movie_page && *(void**)(kScreen + 0x19))
+        ((FillRectFn)kFillRect)((void*)kScreen, 0, 0, *(int*)kScreenWidth - 1, *(int*)kScreenHeight - 1);
+    g_movie_page = nullptr;
+    ((CloseWindowFn)kCloseWindow)(win);
+}
+
+static void install_movie_hook() {
+    uint32_t close_rel = (uint32_t)(kCloseWindow - (kMovieCloseCall + 5));
+    if (memcmp((void*)kMovieBackdrop, kMovieBackdropCode, sizeof(kMovieBackdropCode)) != 0 ||
+        memcmp((void*)kFillRect, kFillRectCode, sizeof(kFillRectCode)) != 0 ||
+        !is_imm32(kMovieCloseCall, kCallRel32, close_rel)) {
+        log_line("Game: movie player not recognised, left as is");
+        return;
+    }
+    o_movie_backdrop = (MovieBackdropFn)hook_code(kMovieBackdrop, kMovieBackdropPrologue, (void*)h_movie_backdrop);
+    patch_imm32(kMovieCloseCall, (uint32_t)((uintptr_t)h_close_movie - (kMovieCloseCall + 5)));
 }
 
 // UI events carry the mouse position in screen coordinates (+0x14/+0x18) and +0x1c the
@@ -609,7 +745,7 @@ static void page_events_in_page_coords() {
 // and the redraw clip box are shifted to the page while they run.
 static const uintptr_t kPageDrawCall = 0x50b4a5;
 static const uint8_t kPageDrawCode[] = {0x6A, 0xFF, 0x6A, 0x00, 0x83, 0xCA, 0xFF, 0xFF, 0xD7};  // push -1; push 0; or edx,-1; call edi
-static const uintptr_t kScreen = 0x57ab88, kScreen8Bit = 0x55d21c;
+static const uintptr_t kScreen8Bit = 0x55d21c;
 static const uintptr_t kClipLeft = 0x57aab8, kClipTop = 0x57aab4, kClipRight = 0x57aaa4, kClipBottom = 0x57aaa0;
 typedef void(__fastcall* PageDrawFn)(int id, int edx, int, int, int x, int y, int w, int h, int);
 
@@ -657,6 +793,78 @@ static void page_draws_in_page_coords() {
     log_line("Game: page draws given page coordinates");
 }
 
+// While a full-screen page is open the game hides mainwin (window +0x49 = 0), as the page covers
+// all of a 1024x768 screen. Around a centred page the old picture stays, and with nothing
+// drawing there a dialog dragged across it would leave a trail. The redraw (0x502200) draws the
+// windows back to front (first at kBackWindow, +0x4d next) at kDrawWindowCall, clipped to the
+// areas listed at kDirtyAreas (+0 left, +4 top, +8 right, +0xc bottom, inclusive, +0x10 next).
+// What mainwin draws is copied there, and the copy fills those areas while mainwin is hidden.
+// Without a mainwin, in the menus, they are filled black.
+static const uintptr_t kDrawWindowCall = 0x50237d, kDrawWindow = 0x5070a0;
+static const uintptr_t kBackWindow = 0x57fea8, kDirtyAreas = 0x57febc;
+typedef void(__fastcall* DrawWindowFn)(uint8_t* win);
+
+enum class Backdrop { Save, Restore, Black };
+
+static void backdrop(Backdrop what) {
+    static uint8_t* copy;
+    static int copy_w, copy_h, copy_bpp;
+    uint8_t* screen = *(uint8_t**)(kScreen + 0x19);
+    int w = *(int*)kScreenWidth, h = *(int*)kScreenHeight, bpp = *(int*)kScreen8Bit ? 1 : 2;
+    if (!screen || w <= 0 || h <= 0) return;
+    bool same_size = copy && copy_w == w && copy_h == h && copy_bpp == bpp;
+    if (what == Backdrop::Restore && !same_size) return;
+    if (what == Backdrop::Save && !same_size) {
+        free(copy);
+        copy = (uint8_t*)malloc((size_t)w * h * bpp);
+        if (!copy) return;
+        copy_w = w;
+        copy_h = h;
+        copy_bpp = bpp;
+        memcpy(copy, screen, (size_t)w * h * bpp);
+        return;
+    }
+    for (const int* a = *(const int**)kDirtyAreas; a; a = *(const int**)(a + 4)) {
+        int left = a[0] < 0 ? 0 : a[0], right = a[2] >= w ? w - 1 : a[2];
+        int top = a[1] < 0 ? 0 : a[1], bottom = a[3] >= h ? h - 1 : a[3];
+        if (left > right) continue;
+        for (int y = top; y <= bottom; y++) {
+            size_t at = ((size_t)y * w + left) * bpp, size = (size_t)(right - left + 1) * bpp;
+            if (what == Backdrop::Save) memcpy(copy + at, screen + at, size);
+            else if (what == Backdrop::Restore) memcpy(screen + at, copy + at, size);
+            else memset(screen + at, 0, size);
+        }
+    }
+}
+
+static void __fastcall h_draw_window(uint8_t* win) {
+    DrawWindowFn draw = (DrawWindowFn)kDrawWindow;
+    // The game's own checks: nothing is painted while redraws are only being collected.
+    bool paints = !*(int*)0x57b3d4 && !*(int*)0x57b3e0 && !*(int*)0x57b3b8;
+    if (win != *(uint8_t**)kBackWindow || !paints) { draw(win); return; }
+    bool visible = *(int*)(win + 0x49) != 0;
+    if (win != g_mainwin) {
+        backdrop(Backdrop::Black);
+        draw(win);
+    } else if (visible) {
+        // Windows in front cut their area out of what is drawn; the copy needs it all.
+        uint8_t* next = *(uint8_t**)(win + 0x4d);
+        *(uint8_t**)(win + 0x4d) = nullptr;
+        draw(win);
+        *(uint8_t**)(win + 0x4d) = next;
+        backdrop(Backdrop::Save);
+    } else {
+        backdrop(Backdrop::Restore);
+    }
+}
+
+static void keep_backdrop_of_pages() {
+    uint32_t rel = (uint32_t)(kDrawWindow - (kDrawWindowCall + 5));
+    if (!is_imm32(kDrawWindowCall, kCallRel32, rel)) { log_line("Game: window drawing not recognised, left as is"); return; }
+    patch_imm32(kDrawWindowCall, (uint32_t)((uintptr_t)h_draw_window - (kDrawWindowCall + 5)));
+    log_line("Game: picture around pages is kept");
+}
+
 // The "Game Paused" / "Game Speed" message (text at 0x57fef8) is drawn centred in a fixed
 // box (100,214)-(923,343), centred on 1024x768. Widening the box to keep the same side
 // margins and moving it down by half the extra height centres it on the real screen; the
@@ -698,6 +906,36 @@ static void move_speed_slider(int dy) {
     log_line("Game: speed slider moved down %d", dy);
 }
 
+// Dragging the map with the middle button is ignored while the pointer is outside 1024x768
+// (cmp ecx, 0x400 for x and cmp edx, 0x300 for y), so on a larger screen the map stops
+// moving past those lines and jumps when the pointer comes back.
+static void widen_map_drag(int screen_w, int screen_h) {
+    const uintptr_t kDragRight = 0x47ae66, kDragBottom = 0x47ae72;
+    if (*(const uint8_t*)kDragRight != 0x81 || !is_imm32(kDragRight + 1, kModRmCmpEcx, 1024) ||
+        *(const uint8_t*)kDragBottom != 0x81 || !is_imm32(kDragBottom + 1, kModRmCmpEdx, 768)) {
+        log_line("Game: map dragging not recognised, left as is");
+        return;
+    }
+    patch_imm32(kDragRight + 1, screen_w);
+    patch_imm32(kDragBottom + 1, screen_h);
+    log_line("Game: map dragging works on the whole screen");
+}
+
+// The minimap's grain is computed per pixel, with each row y shifted by
+// (y * 0x5744e7) % max(713 - y, 1). The original minimap ends at row 711; moved further down,
+// every row gets shift 0 and the grain turns into vertical lines. Moving the 713 (mov edx,
+// 0x2c9 in the 8-bit and the 16-bit loop) with the panel keeps the original divisors.
+static void fix_minimap_grain(int dy) {
+    const uintptr_t kGrain8Bit = 0x4aca75, kGrain16Bit = 0x4acc11;
+    if (!is_imm32(kGrain8Bit, kMovEdxImm32, 0x2c9) || !is_imm32(kGrain16Bit, kMovEdxImm32, 0x2c9)) {
+        log_line("Game: minimap grain not recognised, left as is");
+        return;
+    }
+    patch_imm32(kGrain8Bit, 0x2c9u + dy);
+    patch_imm32(kGrain16Bit, 0x2c9u + dy);
+    log_line("Game: minimap grain follows the panel");
+}
+
 // Runs inside the game's display probe, after the settings defaults are set and before a
 // mode is chosen. Mode 0 is the game's own resizable window; its size is taken from +0x10/+0x14.
 void game_on_display_probe() {
@@ -714,10 +952,16 @@ void game_on_display_probe() {
     *(LONG*)(s + 0x14) = h;
     game_log_settings("forced wide");
     install_layout_hook();
+    install_movie_hook();
     if (w > 1024 || h > 768) centre_flash_message(w, h);
-    if (h > 768) move_speed_slider(h - 768);
+    if (h > 768) {
+        move_speed_slider(h - 768);
+        fix_minimap_grain(h - 768);
+    }
     if (w > 1024 || h > 768) {
+        widen_map_drag(w, h);
         page_events_in_page_coords();
         page_draws_in_page_coords();
+        keep_backdrop_of_pages();
     }
 }

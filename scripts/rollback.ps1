@@ -5,6 +5,7 @@ param([switch]$Check, [switch]$RestoreSaves)
 . "$PSScriptRoot\common.ps1"
 
 if (-not (Test-Path $ManifestPath)) { throw "No original backup found at $BackupDir, so there is nothing to roll back to." }
+Assert-BackupIsForGameDir
 if (-not $Check) { Assert-GameNotRunning }
 
 $manifest = Import-Csv $ManifestPath
